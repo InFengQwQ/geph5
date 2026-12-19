@@ -36,7 +36,9 @@ pub(super) struct HandshakenSession {
 }
 
 pub(super) fn dial_backoff(failures: f64) -> Duration {
-    Duration::from_secs_f64((rand::rng().random_range(0.0..0.1) * failures.exp2()).min(120.0))
+    const MAX_BACKOFF_SECS: f64 = 10.0;
+    let ceiling = (0.1 * failures.exp2()).min(MAX_BACKOFF_SECS);
+    Duration::from_secs_f64(ceiling * rand::rng().random_range(0.5..=1.0))
 }
 
 pub(super) fn dial_timeout(failures: f64) -> Duration {
@@ -227,5 +229,42 @@ async fn client_auth(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dial_backoff_is_capped_at_ten_seconds_with_half_to_full_jitter() {
+        for failures in [0.0f64, 1.0, 2.0, 6.0] {
+            let ceiling = (0.1 * failures.exp2()).min(10.0);
+            for _ in 0..64 {
+                let wait = dial_backoff(failures).as_secs_f64();
+                assert!(
+                    (ceiling * 0.5..=ceiling).contains(&wait),
+                    "wait={wait}s ceiling={ceiling}s failures={failures}"
+                );
+            }
+        }
+        for failures in [7.0, 8.0, 16.0, 128.0, f64::INFINITY] {
+            for _ in 0..64 {
+                let wait = dial_backoff(failures).as_secs_f64();
+                assert!(
+                    (5.0..=10.0).contains(&wait),
+                    "wait={wait}s failures={failures}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dial_backoff_jitters_below_the_ceiling() {
+        let samples: Vec<f64> = (0..64).map(|_| dial_backoff(16.0).as_secs_f64()).collect();
+        let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max - min > 0.1, "jitter too small: min={min}s max={max}s");
+        assert!((5.0..=10.0).contains(&min) && (5.0..=10.0).contains(&max));
     }
 }

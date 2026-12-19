@@ -1,5 +1,10 @@
 use std::{
+    future::Future,
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -34,13 +39,56 @@ use crate::{
     route_cache::{read_cached_exit_route, write_cached_exit_route},
 };
 
-// A client context has a fixed exit constraint. Only a verified broker response
-// starts the freshness window. Routes recovered from disk are fallback only.
-static RECENT_EXIT_ROUTE: CtxField<moka::future::Cache<(), ExitRouteDescriptor>> = |_| {
-    moka::future::Cache::builder()
-        .time_to_live(Duration::from_secs(60))
-        .build()
-};
+/// Short-lived in-memory cache of verified broker exit routes.
+///
+/// A client context has a fixed exit constraint. Only a verified broker response
+/// starts the freshness window. Routes recovered from disk are fallback only.
+struct RecentExitRouteCache {
+    generation: AtomicU64,
+    entries: moka::future::Cache<u64, ExitRouteDescriptor>,
+}
+
+impl RecentExitRouteCache {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            entries: moka::future::Cache::builder()
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+        }
+    }
+
+    /// Returns the route cached for the current generation, or fetches one.
+    ///
+    /// `try_get_with` coalesces concurrent callers for the same generation and
+    /// leaves failed fetches uncached. Keying by generation means a fetch that
+    /// was already in flight when [`Self::invalidate`] ran lands under the old,
+    /// unreachable generation instead of repopulating the cache.
+    async fn get_or_fetch<F>(&self, fetch: F) -> Result<ExitRouteDescriptor, Arc<anyhow::Error>>
+    where
+        F: Future<Output = anyhow::Result<ExitRouteDescriptor>>,
+    {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.entries.try_get_with(generation, fetch).await
+    }
+
+    /// Discards all cached routes and retires their generation.
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.entries.invalidate_all();
+    }
+}
+
+static RECENT_EXIT_ROUTE: CtxField<RecentExitRouteCache> = |_| RecentExitRouteCache::new();
+
+/// Drops the in-memory broker route so the next attempt asks the broker again.
+///
+/// Advancing the cache generation also fences out broker fetches already in
+/// flight. The on-disk cache remains available as a fallback when the broker is
+/// unreachable.
+pub(crate) fn invalidate_recent_exit_route(ctx: &AnyCtx<Config>) {
+    ctx.get(RECENT_EXIT_ROUTE).invalidate();
+}
 
 fn format_exit_label(exit: &ExitDescriptor) -> String {
     let ip = exit.b2e_listen.ip();
@@ -230,7 +278,7 @@ pub async fn get_dialer_preferring(
 
     let res = ctx
         .get(RECENT_EXIT_ROUTE)
-        .try_get_with((), fetch_exit_route(ctx))
+        .get_or_fetch(fetch_exit_route(ctx))
         .await;
 
     let exit_route = match res {
@@ -890,14 +938,77 @@ mod tests {
 
     #[tokio::test]
     async fn recently_fetched_route_is_reused_with_skewed_clocks() {
-        let ctx = AnyCtx::new(test_config());
         for expiry in [0, u64::MAX] {
-            ctx.get(RECENT_EXIT_ROUTE)
-                .insert((), sample_exit_route(expiry))
+            let ctx = AnyCtx::new(test_config());
+            let cache = ctx.get(RECENT_EXIT_ROUTE);
+            let route = sample_exit_route(expiry);
+            let first = cache.get_or_fetch(async { Ok(route) }).await.unwrap();
+            assert_eq!(first.exit.expiry, expiry);
+
+            let cached = cache
+                .get_or_fetch(async { anyhow::bail!("cached route should be reused") })
                 .await;
+            assert_eq!(cached.unwrap().exit.expiry, expiry);
+
             let (_, exit, _) = get_dialer(&ctx).await.unwrap();
             assert_eq!(exit.expiry, expiry);
         }
+    }
+
+    #[tokio::test]
+    async fn invalidating_recent_exit_route_drops_cached_route() {
+        let ctx = AnyCtx::new(test_config());
+        let cache = ctx.get(RECENT_EXIT_ROUTE);
+        cache
+            .get_or_fetch(async { Ok(sample_exit_route(123)) })
+            .await
+            .unwrap();
+
+        invalidate_recent_exit_route(&ctx);
+
+        let fresh = cache
+            .get_or_fetch(async { Ok(sample_exit_route(456)) })
+            .await
+            .unwrap();
+        assert_eq!(fresh.exit.expiry, 456);
+    }
+
+    #[tokio::test]
+    async fn invalidating_recent_exit_route_fences_an_in_flight_fetch() {
+        let ctx = AnyCtx::new(test_config());
+        let cache = ctx.get(RECENT_EXIT_ROUTE);
+        let stale = sample_exit_route(1);
+        let fresh = sample_exit_route(2);
+        let (fetch_started_tx, fetch_started_rx) = tokio::sync::oneshot::channel();
+        let (release_fetch_tx, release_fetch_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let fetch_stale = async move {
+            fetch_started_tx.send(()).unwrap();
+            release_fetch_rx.await.unwrap();
+            Ok(stale)
+        };
+        let invalidate_and_refetch = async {
+            fetch_started_rx.await.unwrap();
+            invalidate_recent_exit_route(&ctx);
+            let route = cache
+                .get_or_fetch(async { Ok(fresh.clone()) })
+                .await
+                .unwrap();
+            assert_eq!(route.exit.expiry, 2);
+            release_fetch_tx.send(()).unwrap();
+        };
+
+        let (stale_result, ()) =
+            tokio::join!(cache.get_or_fetch(fetch_stale), invalidate_and_refetch);
+        assert_eq!(stale_result.unwrap().exit.expiry, 1);
+
+        // The stale fetch finished last, but its result landed under the retired
+        // generation; the freshly fetched route must still be the cached one.
+        let cached = cache
+            .get_or_fetch(async { anyhow::bail!("fresh route should be cached") })
+            .await
+            .unwrap();
+        assert_eq!(cached.exit.expiry, 2);
     }
 
     #[tokio::test]
