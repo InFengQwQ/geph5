@@ -16,7 +16,10 @@ use std::{
 };
 
 use crate::{
-    Config, auth::IS_PLUS, bw_accounting::bw_accounting_client_loop, get_dialer::get_dialer,
+    Config,
+    auth::IS_PLUS,
+    bw_accounting::bw_accounting_client_loop,
+    get_dialer::{get_dialer, invalidate_recent_exit_route},
 };
 
 use self::{
@@ -71,9 +74,11 @@ async fn bootstrap_loop(ctx: AnyCtx<Config>) -> Infallible {
         pool.notify
             .wait_until(|| (pool.active_count() == 0).then_some(()))
             .await;
+        invalidate_recent_exit_route(&ctx);
         let mut failures = 0.0f64;
         while pool.active_count() == 0 {
-            match establish_and_activate(&ctx, None, dial_timeout(failures), "bootstrap", true).await
+            match establish_and_activate(&ctx, None, dial_timeout(failures), "bootstrap", true)
+                .await
             {
                 Ok(_) => break,
                 Err(err) => {
@@ -207,7 +212,15 @@ async fn establish_and_activate(
     } else {
         "full_race"
     };
-    let hs = establish_session(ctx, preferred_addr, timeout_time).await?;
+    let hs = match establish_session(ctx, preferred_addr, timeout_time).await {
+        Ok(hs) => hs,
+        Err(err) => {
+            // A failed dial can come from a cached dead route in any loop
+            // (bootstrap, rotation, or scale-up), not just when the pool drains.
+            invalidate_recent_exit_route(ctx);
+            return Err(err);
+        }
+    };
     let session = hs.session;
     let driver = geph5_rt::spawn(drive_active_session(ctx.clone(), session.clone()));
 
