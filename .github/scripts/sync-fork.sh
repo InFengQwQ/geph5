@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Merge upstream into SYNC_BRANCH for review: keep the fork side of conflicts
-# and list them in the PR so the sync can always be inspected and decided on.
+# Merge upstream into a generated SYNC_BRANCH for review: keep the fork side of
+# conflicts and list them in the PR so the sync can always be inspected and
+# decided on. Never rewrite or reuse manual commits on SYNC_BRANCH.
 set -euo pipefail
 
 : "${SYNC_BRANCH:?SYNC_BRANCH is required}"
@@ -18,6 +19,21 @@ if ! git remote get-url upstream >/dev/null 2>&1; then
 fi
 git fetch --no-tags upstream "$UPSTREAM_BRANCH"
 upstream="upstream/$UPSTREAM_BRANCH"
+
+# SYNC_BRANCH is generated. Refuse to overwrite a manual commit on the remote
+# branch; only tips produced by this workflow may be replaced.
+remote_tip="$(git ls-remote --heads origin "$SYNC_BRANCH" | awk 'NR == 1 {print $1}')"
+if [ -n "$remote_tip" ]; then
+  git fetch --no-tags origin "$SYNC_BRANCH" >/dev/null
+  remote_subject="$(git log -1 --format=%s "$remote_tip")"
+  case "$remote_subject" in
+    "chore: sync upstream "*) ;;
+    *)
+      echo "Refusing to overwrite non-generated commit $remote_tip on $SYNC_BRANCH: $remote_subject" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 git switch -C "$SYNC_BRANCH"
 
@@ -67,9 +83,10 @@ fi
 
 git add -A
 
-# Upstream should not ship binaries. Catch anything the merge added or changed.
-binaries="$(git diff --cached --name-only --diff-filter=AM |
-  grep -Ei '\.(exe|dll|jar|zip|pak|node)$' || true)"
+# Upstream should not ship binaries. Catch anything the merge added, changed, or
+# renamed, including the common Unix library and archive extensions.
+binaries="$(git diff --cached --name-only --diff-filter=ACMR |
+  grep -Ei '\.(exe|dll|so|dylib|jar|zip|7z|tar|gz|pak|node|bin)$' || true)"
 if [ -n "$binaries" ]; then
   {
     printf '### Binaries are not allowed\n\n'
@@ -98,14 +115,20 @@ if [ -n "$lfs_pointers" ]; then
   exit 1
 fi
 
-if git diff --cached --quiet; then
-  git merge --abort >/dev/null 2>&1 || true
-  printf 'Nothing to merge: the fork already has every upstream change.\n' >> "$notes"
-  echo "changed=false" >> "${GITHUB_OUTPUT:-/dev/null}"
-else
-  git commit -q -m "chore: sync upstream $(date -u +%Y-%m-%d)"
-  git push --force origin "$SYNC_BRANCH"
+# A merge commit is a real sync even when the resolved tree matches HEAD: every
+# upstream edit may have been kept on the fork side. Record the merge so the
+# same commits are not silently dropped and retried forever; the PR notes list
+# any conflicts that made the tree unchanged.
+if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  if git diff --cached --quiet; then
+    printf 'Resolved tree matches the fork tip; this merge only records upstream ancestry (see conflicts above).\n\n' >> "$notes"
+  fi
+  git commit --allow-empty -q -m "chore: sync upstream $(date -u +%Y-%m-%d)"
+  git push --force-with-lease origin "$SYNC_BRANCH"
   echo "changed=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+else
+  printf 'Nothing to merge: upstream is already merged into the fork.\n' >> "$notes"
+  echo "changed=false" >> "${GITHUB_OUTPUT:-/dev/null}"
 fi
 
 cat "$notes" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

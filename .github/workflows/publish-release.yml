@@ -6,13 +6,12 @@ on:
       - geph5
     paths-ignore:
       - '.github/**'
-      - 'AGENTS.md'
-      - 'README.md'
+      - '**.md'
       - '.gitignore'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-release
@@ -23,9 +22,12 @@ env:
 
 jobs:
   build-windows:
+    if: github.ref == 'refs/heads/geph5'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -42,16 +44,19 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/geph5-client.exe dist/geph5-client-windows-x86_64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
           path: dist/geph5-client-windows-x86_64.exe
           if-no-files-found: error
 
   build-linux:
+    if: github.ref == 'refs/heads/geph5'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install musl tools
         run: |
@@ -65,36 +70,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          key: linux-musl
 
       - name: Build client
         run: >-
           cargo build --locked --release --target x86_64-unknown-linux-musl
-          --features aws_lambda --manifest-path binaries/geph5-client/Cargo.toml
+          -p geph5-client
 
       - name: Stage binary
         run: |
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/geph5-client dist/geph5-client-linux-x86_64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
           path: dist/geph5-client-linux-x86_64
           if-no-files-found: error
 
   publish:
+    if: github.ref == 'refs/heads/geph5'
     needs: [build-windows, build-linux]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 20
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -9,7 +9,7 @@
 ## 资源
 
 - 二进制走 GitHub Release，tag 为 `geph5-client-v<上游版本>-fork.<run_number>`；每个 release 附 `SHA256SUMS.txt`，资产名固定为 `geph5-client-windows-x86_64.exe`、`geph5-client-linux-x86_64`。
-- 发布由 `Publish release` 在 push `geph5` 时自动构建；文档、工作流改动不触发无意义的发布。
+- 发布由 `Publish release` 在 push `geph5` 时自动构建；`.github/**`、Markdown 文档和 `.gitignore` 改动不触发无意义的发布。
 - 安装包、日志、下载缓存都是本地状态，不进仓库。
 
 ## 文档与注释
@@ -22,7 +22,7 @@
 
 - 一次一个方向：上游同步、fork 自有修复、清理、配置各自独立；commit 用英文 conventional。
 - `master` 只做上游镜像，每次同步由 Action fast-forward 到 `geph-official/geph5@master`，不放 fork 提交。
-- fork 自有、直接发布的内容在 `geph5`（默认分支）；能上游接受的修复从 `upstream/master` 开主题分支，再 cherry-pick 回 `geph5`；同步用 merge，不改写历史。
+- fork 自有、直接发布的内容在 `geph5`（默认分支）；能上游接受的修复从上游 `master` 开 `upstream/<主题>` 分支（同类修复追加原分支、长期保留；提 PR 前 rebase 到最新上游，默认不主动开 PR），再 cherry-pick 回 `geph5`；同步用 merge，不改写历史。
 - 分支在仓库外 worktree 开；提交前先读 diff，本地跑相关测试与 clippy。
 
 ## 依赖与来源
@@ -33,19 +33,20 @@
 
 ## 同步与发布
 
-- `Sync fork` 在 UTC 0 点和 12 点（北京时间 08:00、20:00）探测上游，有新提交才把 `upstream/master` merge 进 `chore/sync-fork` 并开/更新到 `geph5` 的 PR，不自动合 `geph5`；每次都把 `master` fast-forward 到上游。
-- 同步遇到冲突时保留 fork 侧并在 PR 正文逐文件列出；合并前必须确认这些上游改动是否还需要人工移植。没有任何待同步内容时关闭陈旧 PR。
+- `Sync fork` 在 UTC 0 点和 12 点（北京时间 08:00、20:00）探测上游，先把 `master` fast-forward 到上游，再把新提交 merge 进生成的 `chore/sync-fork` 并开/更新到 `geph5` 的 PR，不自动合 `geph5`、不改写历史。
+- 同步遇到冲突时保留 fork 侧并在 PR 正文逐文件列出；解决后即使树与 `geph5` 相同也提交 merge commit 并开 PR 记录上游祖先，合并前必须确认被保留或丢弃的上游改动是否还需要人工移植。没有任何待同步内容时关闭陈旧 PR。
+- 同步 PR 只用 merge commit 合入（仓库已关闭 squash/rebase）；`chore/sync-fork` 是生成分支，不在上面手改，工作流用 lease 保护避免覆盖手工提交。
 - 同步合并进 `geph5` 后，`Publish release` 自动编译 Windows x64 与 Linux x86_64(musl) 客户端并发布 GitHub Release；本地安装不自动发生。
-- 发行资产只从 `geph5` 的提交构建；`workflow_dispatch` 可手动重发，`master` 镜像不触发发布。
+- 发行资产只从 `geph5` 的提交构建；`workflow_dispatch` 也必须选 `geph5`，`master` 镜像不触发发布。fork 上上游自带的 `Build and Upload`、`TelegramNotifier` 保持 disabled；不删其文件，避免同步冲突。
 
 ## 更新源
 
-- 对外分发源是 fork 的 GitHub Releases，不依赖上游 R2 secrets。
-- 客户端内 `updates.rs` 仍校验上游 minisign 签名的清单，GUI 自动更新会安装上游完整安装包；在自己签名的清单、更新安装包和客户端更新路径落地前，不伪造官方清单，也不把官方公钥替换成无签名兜底。
+- 手动下载与对外分发源是 fork 的 GitHub Releases，不依赖上游 R2 secrets；fork Release 不参与客户端内自动更新。
+- 客户端内 `updates.rs` 仍取上游 minisign 签名的清单；Windows/macOS 的 GUI 自动更新会安装上游完整安装包，Linux 仅下载后退出。在自己签名的清单、更新安装包和客户端更新路径落地前，不伪造官方清单，也不把官方公钥替换成无签名兜底。
 - 需要 fork 自动更新时，先决定更新载体（完整安装包或仅 `geph5-client.exe`）、签名密钥托管与回滚方式，再改 `updates.rs` 和发布流水线。
 
 ## 验证与交流
 
 - 能读代码、配置、网络定论的先读；不反复实测同一项，必须实测用真实流程；测完清现场。
-- 合并同步 PR 前看构建结论；发布后以资产校验和与实际下载结果为准。
+- 合并同步 PR 前先本地验证受影响改动；合并后由 `Publish release` 编译，发布后以资产校验和与实际下载结果为准。
 - 结论用事实和数字；先说明再做，没让做的不做；不确定先问，范围一次说全。

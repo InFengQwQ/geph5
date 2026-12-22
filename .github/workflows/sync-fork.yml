@@ -28,20 +28,21 @@ jobs:
       MIRROR_BRANCH: ${{ vars.MIRROR_BRANCH || 'master' }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ vars.FORK_BRANCH || 'geph5' }}
           fetch-depth: 0
 
-      - name: Merge upstream into sync branch
-        id: merge
-        run: bash .github/scripts/sync-fork.sh
-
+      # Mirror first so a merge-guard failure never leaves the upstream mirror stale.
       - name: Mirror upstream into ${{ vars.MIRROR_BRANCH || 'master' }}
         run: |
           set -euo pipefail
           git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "$UPSTREAM_BRANCH"
           git push origin "FETCH_HEAD:refs/heads/${MIRROR_BRANCH}"
+
+      - name: Merge upstream into sync branch
+        id: merge
+        run: bash .github/scripts/sync-fork.sh
 
       - name: Open pull request
         if: steps.merge.outputs.changed == 'true'
