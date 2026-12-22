@@ -31,6 +31,7 @@ pub mod logging;
 mod session;
 
 mod get_dialer;
+mod ip_family;
 mod pac;
 mod port_forward;
 mod route_cache;

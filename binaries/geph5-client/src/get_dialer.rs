@@ -36,6 +36,7 @@ use crate::{
     device_metadata::get_device_metadata,
     dial_logging::{logged_branch, tagged_stage},
     early_death::{EARLY_DEATHS, EarlyDeathTracker},
+    ip_family::{self, AbortOnIpv6Down, Ipv6Flight},
     route_cache::{read_cached_exit_route, write_cached_exit_route},
 };
 
@@ -405,7 +406,46 @@ fn dialer_from_exit_route(
     } = exit_route;
 
     let combined_routes = combine_exit_route(exit.clone(), route, ctx.init().allow_direct);
-    let bridge_dialer = build_preferring_dialer(ctx, &combined_routes, preferred_addr);
+    // Prune broker-derived IPv6-only branches before the preferred-route split
+    // so an unusable IPv6 preferred address cannot be selected and then block
+    // the IPv4 fallback. The raw signed route and disk cache are left untouched;
+    // only this attempt's dialer tree is shaped. Explicit diagnostic_route and
+    // ExitConstraint::Direct bypass this and are dialed as requested; the
+    // allow_direct ConnTest branch added by combine_exit_route is broker-derived
+    // and is pruned like any other IPv6 branch.
+    let pruned;
+    let effective_routes = if !route_contains_ipv6_endpoint(&combined_routes) || ip_family::usable()
+    {
+        &combined_routes
+    } else {
+        match prune_ipv6_route(&combined_routes) {
+            Some(pruned_route) => {
+                tracing::debug!(
+                    original = %format_route_branch(&combined_routes),
+                    effective = %format_route_branch(&pruned_route),
+                    "local IPv6 is unavailable; skipping IPv6-only route branches"
+                );
+                pruned = pruned_route;
+                &pruned
+            }
+            None if ip_family::recently_unavailable() => {
+                anyhow::bail!(
+                    "local IPv6 stack/route recently failed and the broker route has no IPv4 branch"
+                );
+            }
+            None => {
+                // Avoid turning a false-negative probe into a guaranteed
+                // failure when the broker only offered IPv6 routes. Let the
+                // real dial and the per-flight IPv6 failure gate handle it.
+                tracing::debug!(
+                    route = %format_route_branch(&combined_routes),
+                    "local IPv6 is unavailable and no IPv4 branch exists; attempting the route as-is"
+                );
+                &combined_routes
+            }
+        }
+    };
+    let bridge_dialer = build_preferring_dialer(ctx, effective_routes, preferred_addr);
 
     Ok((exit_pubkey, exit, bridge_dialer))
 }
@@ -415,23 +455,27 @@ fn build_preferring_dialer(
     combined_routes: &RouteDescriptor,
     preferred_addr: Option<SocketAddr>,
 ) -> DynDialer {
+    // Preferred and fallback belong to the same dial attempt and share one
+    // IPv6 failure signal, so a preferred-route IPv6 failure aborts pending
+    // IPv6-only branches in the fallback too.
+    let flight = Ipv6Flight::new();
     if let Some(addr) = preferred_addr
         && !ctx.get(EARLY_DEATHS).is_penalized(addr)
         && let Some((preferred, fallback)) = split_preferred_route(combined_routes, addr)
     {
         tracing::debug!(%addr, "preferring existing bridge route before full race");
-        let preferred_dialer = route_to_dialer(ctx, &preferred);
+        let preferred_dialer = route_to_dialer_with_flight(ctx, &preferred, &flight);
         return match fallback {
             Some(rest) => PreferredDialer {
                 preferred: preferred_dialer,
-                fallback: route_to_dialer(ctx, strip_leading_delay(&rest)),
+                fallback: route_to_dialer_with_flight(ctx, strip_leading_delay(&rest), &flight),
                 fallback_delay: PREFERRED_FALLBACK_DELAY,
             }
             .dynamic(),
             None => preferred_dialer,
         };
     }
-    route_to_dialer(ctx, combined_routes)
+    route_to_dialer_with_flight(ctx, combined_routes, &flight)
 }
 
 fn strip_leading_delay(route: &RouteDescriptor) -> &RouteDescriptor {
@@ -652,25 +696,195 @@ fn combine_exit_route(
 }
 
 fn route_to_dialer(ctx: &AnyCtx<Config>, route: &RouteDescriptor) -> DynDialer {
+    // Proactive IPv6 pruning happens in `dialer_from_exit_route` for
+    // broker-derived routes only. Explicit direct/diagnostic routes and every
+    // runtime rebuild still get the per-flight IPv6 failure gate below.
+    route_to_dialer_with_flight(ctx, route, &Ipv6Flight::new())
+}
+
+fn route_to_dialer_with_flight(
+    ctx: &AnyCtx<Config>,
+    route: &RouteDescriptor,
+    flight: &Ipv6Flight,
+) -> DynDialer {
     // Each race or fallback child is built as a separate branch. Place the
     // early-death delay outside the endpoint's own handshake and timeout, and
     // log once per leaf branch (win or deepest failing stage).
     let mut endpoint = None;
-    let dialer = build_dialer(ctx, route, &mut endpoint);
+    let dialer = build_dialer(ctx, route, flight, &mut endpoint);
     let dialer = if endpoint.is_some() {
         logged_branch(format_route_branch(route), dialer).dynamic()
     } else {
         dialer
     };
-    match endpoint.and_then(|addr| ctx.get(EARLY_DEATHS).delay(addr)) {
+    let dialer = match endpoint.and_then(|addr| ctx.get(EARLY_DEATHS).delay(addr)) {
         Some(delay) => dialer.delay(delay).dynamic(),
         None => dialer,
+    };
+    // Once any IPv6 Tcp leaf on this dial reports a conclusive local failure,
+    // cancel the other IPv6-only branches (including their own delay wrappers).
+    // Mixed branches stay untouched so their IPv4 fallback always runs.
+    if route_is_ipv6_only(route) {
+        AbortOnIpv6Down::new(dialer, flight.clone()).dynamic()
+    } else {
+        dialer
+    }
+}
+
+fn route_is_ipv6_only(route: &RouteDescriptor) -> bool {
+    match route {
+        RouteDescriptor::Tcp(addr) => addr.is_ipv6(),
+        RouteDescriptor::Sosistab3 { lower, .. }
+        | RouteDescriptor::PlainTls { lower, .. }
+        | RouteDescriptor::Timeout { lower, .. }
+        | RouteDescriptor::Delay { lower, .. }
+        | RouteDescriptor::ConnTest { lower, .. }
+        | RouteDescriptor::Hex { lower }
+        | RouteDescriptor::Meeklike { lower, .. } => route_is_ipv6_only(lower),
+        RouteDescriptor::Race(branches) | RouteDescriptor::Fallback(branches) => {
+            !branches.is_empty() && branches.iter().all(route_is_ipv6_only)
+        }
+        RouteDescriptor::Other(_) => false,
+    }
+}
+
+fn route_contains_ipv6_endpoint(route: &RouteDescriptor) -> bool {
+    match route {
+        RouteDescriptor::Tcp(addr) => addr.is_ipv6(),
+        RouteDescriptor::Sosistab3 { lower, .. }
+        | RouteDescriptor::PlainTls { lower, .. }
+        | RouteDescriptor::Timeout { lower, .. }
+        | RouteDescriptor::Delay { lower, .. }
+        | RouteDescriptor::ConnTest { lower, .. }
+        | RouteDescriptor::Hex { lower }
+        | RouteDescriptor::Meeklike { lower, .. } => route_contains_ipv6_endpoint(lower),
+        RouteDescriptor::Race(branches) | RouteDescriptor::Fallback(branches) => {
+            branches.iter().any(route_contains_ipv6_endpoint)
+        }
+        RouteDescriptor::Other(_) => false,
+    }
+}
+
+/// Drops branches whose every leaf endpoint is IPv6. Wrappers around a pruned
+/// branch (its timeout/delay/conn-test/handshake layers) are dropped with it;
+/// wrappers around a surviving IPv4 branch are kept exactly as the broker sent
+/// them, including that bridge's own intentional delay.
+fn prune_ipv6_route(route: &RouteDescriptor) -> Option<RouteDescriptor> {
+    match route {
+        RouteDescriptor::Tcp(addr) => (!addr.is_ipv6()).then(|| route.clone()),
+        RouteDescriptor::Sosistab3 { cookie, lower } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::Sosistab3 {
+                cookie: cookie.clone(),
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::PlainTls { sni_domain, lower } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::PlainTls {
+                sni_domain: sni_domain.clone(),
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::Timeout {
+            milliseconds,
+            lower,
+        } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::Timeout {
+                milliseconds: *milliseconds,
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::Delay {
+            milliseconds,
+            lower,
+        } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::Delay {
+                milliseconds: *milliseconds,
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::ConnTest { ping_count, lower } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::ConnTest {
+                ping_count: *ping_count,
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::Hex { lower } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::Hex {
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::Meeklike { key, cfg, lower } => {
+            let lower = prune_ipv6_route(lower)?;
+            Some(RouteDescriptor::Meeklike {
+                key: key.clone(),
+                cfg: *cfg,
+                lower: Box::new(lower),
+            })
+        }
+        RouteDescriptor::Race(branches) | RouteDescriptor::Fallback(branches) => {
+            let is_race = matches!(route, RouteDescriptor::Race(_));
+            let mut kept: Vec<RouteDescriptor> =
+                branches.iter().filter_map(prune_ipv6_route).collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ if is_race => Some(RouteDescriptor::Race(kept)),
+                _ => Some(RouteDescriptor::Fallback(kept)),
+            }
+        }
+        // Unknown route variants are left for the broker/client handshake to
+        // validate; we cannot prove they are IPv6-only, so never drop them.
+        RouteDescriptor::Other(_) => Some(route.clone()),
+    }
+}
+
+struct Ipv6AwareTcpDialer {
+    dest_addr: SocketAddr,
+    flight: Ipv6Flight,
+}
+
+#[async_trait]
+impl Dialer for Ipv6AwareTcpDialer {
+    type P = <BoundTcpDialer as Dialer>::P;
+
+    async fn dial(&self) -> std::io::Result<Self::P> {
+        match (BoundTcpDialer {
+            dest_addr: self.dest_addr,
+        })
+        .dial()
+        .await
+        {
+            Ok(pipe) => {
+                ip_family::note_ipv6_success();
+                Ok(pipe)
+            }
+            Err(err) => {
+                if ip_family::is_ipv6_connect_failure(&err) {
+                    // Destination-specific failures abort this flight only.
+                    // Host-level failures also briefly suppress IPv6 for
+                    // subsequent dials so a no-IPv6 host does not pay the
+                    // timeout on every retry.
+                    if ip_family::is_ipv6_host_unavailable(&err) {
+                        ip_family::suppress_for_retry();
+                    }
+                    self.flight.mark_down();
+                }
+                Err(err)
+            }
+        }
     }
 }
 
 fn build_dialer(
     ctx: &AnyCtx<Config>,
     route: &RouteDescriptor,
+    flight: &Ipv6Flight,
     endpoint: &mut Option<std::net::SocketAddr>,
 ) -> DynDialer {
     use sillad_native_tls::TlsDialer;
@@ -679,10 +893,21 @@ fn build_dialer(
         RouteDescriptor::Tcp(addr) => {
             let addr = *addr;
             *endpoint = Some(addr);
-            tagged_stage("tcp", BoundTcpDialer { dest_addr: addr }).dynamic()
+            if addr.is_ipv6() {
+                tagged_stage(
+                    "tcp",
+                    Ipv6AwareTcpDialer {
+                        dest_addr: addr,
+                        flight: flight.clone(),
+                    },
+                )
+                .dynamic()
+            } else {
+                tagged_stage("tcp", BoundTcpDialer { dest_addr: addr }).dynamic()
+            }
         }
         RouteDescriptor::Sosistab3 { cookie, lower } => {
-            let inner = build_dialer(ctx, lower, endpoint);
+            let inner = build_dialer(ctx, lower, flight, endpoint);
             tagged_stage(
                 "sosistab3",
                 SosistabDialer {
@@ -694,28 +919,28 @@ fn build_dialer(
         }
         RouteDescriptor::Race(inside) => inside
             .iter()
-            .map(|s| route_to_dialer(ctx, s))
+            .map(|s| route_to_dialer_with_flight(ctx, s, flight))
             .reduce(|a, b| a.race(b).dynamic())
             .unwrap_or_else(|| FailingDialer.dynamic()),
         RouteDescriptor::Fallback(a) => a
             .iter()
-            .map(|s| route_to_dialer(ctx, s))
+            .map(|s| route_to_dialer_with_flight(ctx, s, flight))
             .reduce(|a, b| a.fallback(b).dynamic())
             .unwrap_or_else(|| FailingDialer.dynamic()),
         RouteDescriptor::Timeout {
             milliseconds,
             lower,
-        } => build_dialer(ctx, lower, endpoint)
+        } => build_dialer(ctx, lower, flight, endpoint)
             .timeout(Duration::from_millis(*milliseconds as _))
             .dynamic(),
         RouteDescriptor::Delay {
             milliseconds,
             lower,
-        } => build_dialer(ctx, lower, endpoint)
+        } => build_dialer(ctx, lower, flight, endpoint)
             .delay(Duration::from_millis((*milliseconds).into()))
             .dynamic(),
         RouteDescriptor::ConnTest { ping_count, lower } => {
-            let lower = build_dialer(ctx, lower, endpoint);
+            let lower = build_dialer(ctx, lower, flight, endpoint);
             tagged_stage(
                 "conntest",
                 ConnTestDialer {
@@ -726,12 +951,12 @@ fn build_dialer(
             .dynamic()
         }
         RouteDescriptor::Hex { lower } => {
-            let lower = build_dialer(ctx, lower, endpoint);
+            let lower = build_dialer(ctx, lower, flight, endpoint);
             tagged_stage("hex", HexDialer { inner: lower }).dynamic()
         }
         RouteDescriptor::Other(_) => FailingDialer.dynamic(),
         RouteDescriptor::PlainTls { sni_domain, lower } => {
-            let lower = build_dialer(ctx, lower, endpoint);
+            let lower = build_dialer(ctx, lower, flight, endpoint);
             let mut builder = native_tls::TlsConnector::builder();
             builder
                 .use_sni(sni_domain.is_some())
@@ -755,7 +980,7 @@ fn build_dialer(
             .dynamic()
         }
         RouteDescriptor::Meeklike { key, cfg, lower } => {
-            let lower = build_dialer(ctx, lower, endpoint);
+            let lower = build_dialer(ctx, lower, flight, endpoint);
             tagged_stage(
                 "meeklike",
                 MeeklikeDialer {
@@ -1116,5 +1341,228 @@ mod tests {
         assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(fb_addr));
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    fn route_json(route: &RouteDescriptor) -> serde_json::Value {
+        serde_json::to_value(route).unwrap()
+    }
+
+    fn ipv6_branch(delay_ms: u32) -> RouteDescriptor {
+        RouteDescriptor::Delay {
+            milliseconds: delay_ms,
+            lower: Box::new(RouteDescriptor::Sosistab3 {
+                cookie: "v6-cookie".into(),
+                lower: Box::new(RouteDescriptor::Tcp(
+                    "[2001:41d0:304:300::469f]:29336".parse().unwrap(),
+                )),
+            }),
+        }
+    }
+
+    #[test]
+    fn pruning_ipv6_keeps_ipv4_fallback_delay_and_conn_test() {
+        let v4_exit: SocketAddr = "88.216.197.28:18000".parse().unwrap();
+        let v4_bridge: SocketAddr = "51.44.222.28:29878".parse().unwrap();
+        let v6: SocketAddr = "[2001:41d0:304:300::469f]:29336".parse().unwrap();
+
+        // Mirrors the observed broker route: IPv6 is preferred under a 5s
+        // timeout; the IPv4 bridge carries its own 5000+50ms bridge delay.
+        let route = RouteDescriptor::Race(vec![
+            RouteDescriptor::ConnTest {
+                ping_count: 1,
+                lower: Box::new(RouteDescriptor::Tcp(v4_exit)),
+            },
+            RouteDescriptor::Fallback(vec![
+                RouteDescriptor::Timeout {
+                    milliseconds: 5000,
+                    lower: Box::new(RouteDescriptor::Delay {
+                        milliseconds: 5000,
+                        lower: Box::new(RouteDescriptor::Sosistab3 {
+                            cookie: "v6-cookie".into(),
+                            lower: Box::new(RouteDescriptor::Tcp(v6)),
+                        }),
+                    }),
+                },
+                RouteDescriptor::Delay {
+                    milliseconds: 5050,
+                    lower: Box::new(RouteDescriptor::Sosistab3 {
+                        cookie: "v4-cookie".into(),
+                        lower: Box::new(RouteDescriptor::Tcp(v4_bridge)),
+                    }),
+                },
+            ]),
+            ipv6_branch(6000),
+        ]);
+
+        let expected = RouteDescriptor::Race(vec![
+            RouteDescriptor::ConnTest {
+                ping_count: 1,
+                lower: Box::new(RouteDescriptor::Tcp(v4_exit)),
+            },
+            // Only the IPv6 primary and its timeout/delay wrapper disappear;
+            // the IPv4 bridge's own 5050ms delay must remain.
+            RouteDescriptor::Delay {
+                milliseconds: 5050,
+                lower: Box::new(RouteDescriptor::Sosistab3 {
+                    cookie: "v4-cookie".into(),
+                    lower: Box::new(RouteDescriptor::Tcp(v4_bridge)),
+                }),
+            },
+        ]);
+
+        let pruned = prune_ipv6_route(&route).expect("IPv4 branches must survive");
+        assert_eq!(route_json(&pruned), route_json(&expected));
+        assert!(!route_is_ipv6_only(&pruned));
+    }
+
+    #[test]
+    fn pruning_keeps_wrappers_around_surviving_ipv4_and_unknown_routes() {
+        let v4: SocketAddr = "51.44.222.28:29878".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+
+        // A timeout around a mixed race still bounds the surviving IPv4 leg.
+        let wrapped_mixed = RouteDescriptor::Timeout {
+            milliseconds: 5000,
+            lower: Box::new(RouteDescriptor::Race(vec![
+                RouteDescriptor::Tcp(v6),
+                RouteDescriptor::Tcp(v4),
+            ])),
+        };
+        let expected_wrapped = RouteDescriptor::Timeout {
+            milliseconds: 5000,
+            lower: Box::new(RouteDescriptor::Tcp(v4)),
+        };
+        assert_eq!(
+            route_json(&prune_ipv6_route(&wrapped_mixed).unwrap()),
+            route_json(&expected_wrapped)
+        );
+
+        // Unknown variants cannot be proven IPv6-only and must be preserved.
+        let other = RouteDescriptor::Other(serde_json::json!({"custom": "x"}));
+        assert_eq!(
+            route_json(&prune_ipv6_route(&other).unwrap()),
+            route_json(&other)
+        );
+        let mixed_unknown =
+            RouteDescriptor::Fallback(vec![RouteDescriptor::Tcp(v6), other.clone()]);
+        assert_eq!(
+            route_json(&prune_ipv6_route(&mixed_unknown).unwrap()),
+            route_json(&other)
+        );
+    }
+
+    #[test]
+    fn pruning_drops_routes_that_only_contain_ipv6() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let only_ipv6 = RouteDescriptor::Race(vec![RouteDescriptor::Tcp(v6), ipv6_branch(1000)]);
+        assert!(route_is_ipv6_only(&only_ipv6));
+        assert!(prune_ipv6_route(&only_ipv6).is_none());
+    }
+
+    #[test]
+    fn pruning_keeps_ipv4_direct_path_when_broker_route_is_ipv6_only() {
+        let exit = sample_exit();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let combined = combine_exit_route(exit.clone(), RouteDescriptor::Tcp(v6), true);
+        let pruned = prune_ipv6_route(&combined).expect("direct IPv4 path survives");
+        let expected = RouteDescriptor::ConnTest {
+            ping_count: 1,
+            lower: Box::new(RouteDescriptor::Tcp(exit.c2e_listen)),
+        };
+        assert_eq!(route_json(&pruned), route_json(&expected));
+    }
+
+    #[tokio::test]
+    async fn pruned_ipv6_fallback_reaches_ipv4_without_the_timeout_wait() {
+        let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+        let route = RouteDescriptor::Fallback(vec![
+            RouteDescriptor::Timeout {
+                milliseconds: 5000,
+                lower: Box::new(RouteDescriptor::Delay {
+                    milliseconds: 5000,
+                    lower: Box::new(RouteDescriptor::Tcp(v6)),
+                }),
+            },
+            RouteDescriptor::Delay {
+                milliseconds: 80,
+                lower: Box::new(RouteDescriptor::Tcp(good_addr)),
+            },
+        ]);
+
+        let pruned = prune_ipv6_route(&route).unwrap();
+        let ctx = AnyCtx::new(test_config());
+        let dialer =
+            route_to_dialer_with_flight(&ctx, &pruned, &crate::ip_family::Ipv6Flight::new());
+        let started = Instant::now();
+        let pipe = dialer.dial().await.unwrap();
+        assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(good_addr));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pruned route must not wait for the 5s IPv6 timeout: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_aborts_pending_ipv6_only_branch_during_delay() {
+        let ctx = AnyCtx::new(test_config());
+        let flight = crate::ip_family::Ipv6Flight::new();
+        let route = RouteDescriptor::Delay {
+            milliseconds: 5000,
+            lower: Box::new(RouteDescriptor::Tcp("[2001:db8::1]:9".parse().unwrap())),
+        };
+        let dialer = route_to_dialer_with_flight(&ctx, &route, &flight);
+        let flight_for_trigger = flight.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            flight_for_trigger.mark_down();
+        });
+
+        let started = Instant::now();
+        let err = match dialer.dial().await {
+            Ok(_) => panic!("IPv6-only branch should have been aborted"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "IPv6-only delay must be cancelled when IPv6 is known down"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_fallback_still_uses_ipv4_when_ipv6_flight_is_down() {
+        let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+        let route = RouteDescriptor::Fallback(vec![
+            RouteDescriptor::Timeout {
+                milliseconds: 5000,
+                lower: Box::new(RouteDescriptor::Delay {
+                    milliseconds: 5000,
+                    lower: Box::new(RouteDescriptor::Tcp(v6)),
+                }),
+            },
+            RouteDescriptor::Delay {
+                milliseconds: 80,
+                lower: Box::new(RouteDescriptor::Tcp(good_addr)),
+            },
+        ]);
+        let ctx = AnyCtx::new(test_config());
+        let flight = crate::ip_family::Ipv6Flight::new();
+        flight.mark_down();
+        let dialer = route_to_dialer_with_flight(&ctx, &route, &flight);
+        let started = Instant::now();
+        let pipe = dialer.dial().await.unwrap();
+        assert_eq!(pipe.remote_addr().unwrap().parse(), Ok(good_addr));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mixed fallback must reach IPv4 without the IPv6 timeout: {elapsed:?}"
+        );
     }
 }
