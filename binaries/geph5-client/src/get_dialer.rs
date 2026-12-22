@@ -58,18 +58,31 @@ impl RecentExitRouteCache {
         }
     }
 
-    /// Returns the route cached for the current generation, or fetches one.
+    /// Returns the route cached for the current generation, or calls `fetch`
+    /// with that generation to produce one.
     ///
     /// `try_get_with` coalesces concurrent callers for the same generation and
     /// leaves failed fetches uncached. Keying by generation means a fetch that
     /// was already in flight when [`Self::invalidate`] ran lands under the old,
-    /// unreachable generation instead of repopulating the cache.
-    async fn get_or_fetch<F>(&self, fetch: F) -> Result<ExitRouteDescriptor, Arc<anyhow::Error>>
+    /// unreachable generation instead of repopulating the cache. Passing the
+    /// generation to `fetch` also lets disk persistence skip retired fetches.
+    async fn get_or_fetch<F, Fut>(
+        &self,
+        fetch: F,
+    ) -> Result<ExitRouteDescriptor, Arc<anyhow::Error>>
     where
-        F: Future<Output = anyhow::Result<ExitRouteDescriptor>>,
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = anyhow::Result<ExitRouteDescriptor>>,
     {
         let generation = self.generation.load(Ordering::Acquire);
-        self.entries.try_get_with(generation, fetch).await
+        self.entries
+            .try_get_with(generation, fetch(generation))
+            .await
+    }
+
+    /// Whether `generation` is still current and may update the disk fallback.
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
     }
 
     /// Discards all cached routes and retires their generation.
@@ -278,7 +291,7 @@ pub async fn get_dialer_preferring(
 
     let res = ctx
         .get(RECENT_EXIT_ROUTE)
-        .get_or_fetch(fetch_exit_route(ctx))
+        .get_or_fetch(|generation| fetch_exit_route(ctx, generation))
         .await;
 
     let exit_route = match res {
@@ -307,7 +320,10 @@ pub async fn get_dialer_preferring(
     dialer_from_exit_route(ctx, exit_route, preferred_addr)
 }
 
-async fn fetch_exit_route(ctx: &AnyCtx<Config>) -> anyhow::Result<ExitRouteDescriptor> {
+async fn fetch_exit_route(
+    ctx: &AnyCtx<Config>,
+    generation: u64,
+) -> anyhow::Result<ExitRouteDescriptor> {
     let (_level, conn_token, sig) = get_connect_token(ctx)
         .await
         .context("could not get connect token")?;
@@ -360,8 +376,17 @@ async fn fetch_exit_route(ctx: &AnyCtx<Config>) -> anyhow::Result<ExitRouteDescr
         .map_err(|e| anyhow::anyhow!("broker refused to serve exit routes: {e}"))?;
     let exit_route = verify_exit_route(ctx, signed_exit_route)?;
 
-    if let Err(err) = write_cached_exit_route(ctx, &ctx.init().exit_constraint, &exit_route).await {
-        tracing::warn!(err = %format_args!("{err:#}"), "could not persist exit route cache");
+    if ctx.get(RECENT_EXIT_ROUTE).is_current(generation) {
+        if let Err(err) =
+            write_cached_exit_route(ctx, &ctx.init().exit_constraint, &exit_route).await
+        {
+            tracing::warn!(err = %format_args!("{err:#}"), "could not persist exit route cache");
+        }
+    } else {
+        tracing::debug!(
+            generation,
+            "skipping disk cache write for retired exit route"
+        );
     }
 
     log_route_ready(ctx, "broker", &exit_route);
@@ -942,11 +967,11 @@ mod tests {
             let ctx = AnyCtx::new(test_config());
             let cache = ctx.get(RECENT_EXIT_ROUTE);
             let route = sample_exit_route(expiry);
-            let first = cache.get_or_fetch(async { Ok(route) }).await.unwrap();
+            let first = cache.get_or_fetch(|_| async { Ok(route) }).await.unwrap();
             assert_eq!(first.exit.expiry, expiry);
 
             let cached = cache
-                .get_or_fetch(async { anyhow::bail!("cached route should be reused") })
+                .get_or_fetch(|_| async { anyhow::bail!("cached route should be reused") })
                 .await;
             assert_eq!(cached.unwrap().exit.expiry, expiry);
 
@@ -960,14 +985,14 @@ mod tests {
         let ctx = AnyCtx::new(test_config());
         let cache = ctx.get(RECENT_EXIT_ROUTE);
         cache
-            .get_or_fetch(async { Ok(sample_exit_route(123)) })
+            .get_or_fetch(|_| async { Ok(sample_exit_route(123)) })
             .await
             .unwrap();
 
         invalidate_recent_exit_route(&ctx);
 
         let fresh = cache
-            .get_or_fetch(async { Ok(sample_exit_route(456)) })
+            .get_or_fetch(|_| async { Ok(sample_exit_route(456)) })
             .await
             .unwrap();
         assert_eq!(fresh.exit.expiry, 456);
@@ -981,31 +1006,39 @@ mod tests {
         let fresh = sample_exit_route(2);
         let (fetch_started_tx, fetch_started_rx) = tokio::sync::oneshot::channel();
         let (release_fetch_tx, release_fetch_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetched_generation = Arc::new(AtomicU64::new(u64::MAX));
+        let generation_slot = Arc::clone(&fetched_generation);
 
-        let fetch_stale = async move {
-            fetch_started_tx.send(()).unwrap();
-            release_fetch_rx.await.unwrap();
-            Ok(stale)
-        };
+        let fetch_stale = cache.get_or_fetch(move |generation| {
+            generation_slot.store(generation, Ordering::Release);
+            async move {
+                fetch_started_tx.send(()).unwrap();
+                release_fetch_rx.await.unwrap();
+                Ok(stale)
+            }
+        });
         let invalidate_and_refetch = async {
             fetch_started_rx.await.unwrap();
             invalidate_recent_exit_route(&ctx);
             let route = cache
-                .get_or_fetch(async { Ok(fresh.clone()) })
+                .get_or_fetch(|_| async { Ok(fresh.clone()) })
                 .await
                 .unwrap();
             assert_eq!(route.exit.expiry, 2);
             release_fetch_tx.send(()).unwrap();
         };
 
-        let (stale_result, ()) =
-            tokio::join!(cache.get_or_fetch(fetch_stale), invalidate_and_refetch);
+        let (stale_result, ()) = tokio::join!(fetch_stale, invalidate_and_refetch);
         assert_eq!(stale_result.unwrap().exit.expiry, 1);
+        assert!(
+            !cache.is_current(fetched_generation.load(Ordering::Acquire)),
+            "the stale fetch must not persist over the invalidated generation"
+        );
 
         // The stale fetch finished last, but its result landed under the retired
         // generation; the freshly fetched route must still be the cached one.
         let cached = cache
-            .get_or_fetch(async { anyhow::bail!("fresh route should be cached") })
+            .get_or_fetch(|_| async { anyhow::bail!("fresh route should be cached") })
             .await
             .unwrap();
         assert_eq!(cached.exit.expiry, 2);

@@ -215,18 +215,6 @@ mod windows_bind {
         if v6 { idx } else { idx.to_be() }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn unicast_if_byte_order() {
-            // IPv4: network byte order (21 -> 0x15000000); IPv6: host order.
-            assert_eq!(unicast_if_value(false, 21), 0x1500_0000);
-            assert_eq!(unicast_if_value(true, 21), 21);
-        }
-    }
-
     fn bind_if4() -> Option<u32> {
         static V: OnceLock<Option<u32>> = OnceLock::new();
         *V.get_or_init(|| env_index("GEPH_VPN_BIND_IF4"))
@@ -243,8 +231,7 @@ mod windows_bind {
         let Some(idx) = bind_if4() else {
             return Ok(());
         };
-        // IP_UNICAST_IF takes the index in network byte order (see below).
-        let value: u32 = idx.to_be();
+        let value = unicast_if_value(false, idx);
         let rc = unsafe {
             setsockopt(
                 socket.as_raw_socket() as SOCKET,
@@ -293,6 +280,18 @@ mod windows_bind {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Some(socket.connect(dest).await?))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unicast_if_byte_order() {
+            // IPv4: network byte order (21 -> 0x15000000); IPv6: host order.
+            assert_eq!(unicast_if_value(false, 21), 0x1500_0000);
+            assert_eq!(unicast_if_value(true, 21), 21);
+        }
     }
 }
 
