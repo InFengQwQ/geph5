@@ -1,0 +1,74 @@
+name: Sync fork
+
+on:
+  schedule:
+    # UTC 0 and 12 = 08:00 and 20:00 Beijing time.
+    - cron: "0 0,12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      # The merge adds an `upstream` remote; pin gh to the fork instead of
+      # letting it resolve one of the two remotes as the target repository.
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'geph-official/geph5' }}
+      UPSTREAM_BRANCH: ${{ vars.UPSTREAM_BRANCH || 'master' }}
+      SYNC_BRANCH: ${{ vars.SYNC_BRANCH || 'chore/sync-fork' }}
+      FORK_BRANCH: ${{ vars.FORK_BRANCH || 'geph5' }}
+      MIRROR_BRANCH: ${{ vars.MIRROR_BRANCH || 'master' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.FORK_BRANCH || 'geph5' }}
+          fetch-depth: 0
+
+      - name: Merge upstream into sync branch
+        id: merge
+        run: bash .github/scripts/sync-fork.sh
+
+      - name: Mirror upstream into ${{ vars.MIRROR_BRANCH || 'master' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "$UPSTREAM_BRANCH"
+          git push origin "FETCH_HEAD:refs/heads/${MIRROR_BRANCH}"
+
+      - name: Open pull request
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          {
+            cat "$RUNNER_TEMP/sync-notes.md"
+            printf '\n---\n'
+            printf 'This PR only syncs upstream; it does not auto-merge into `%s`.\n' "$FORK_BRANCH"
+            printf 'Conflicting files kept the fork side and are listed above; review them before merging.\n'
+          } > "$RUNNER_TEMP/pr-body.md"
+          number="$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number')"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            gh pr create --base "$FORK_BRANCH" --head "$SYNC_BRANCH" \
+              --title "chore: sync upstream" \
+              --body-file "$RUNNER_TEMP/pr-body.md"
+          fi
+
+      - name: Close stale pull request
+        if: steps.merge.outputs.changed != 'true'
+        run: |
+          set -euo pipefail
+          number="$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number')"
+          if [ -n "$number" ]; then
+            gh pr close "$number" --delete-branch
+          else
+            git push origin --delete "$SYNC_BRANCH" 2>/dev/null || true
+          fi

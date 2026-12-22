@@ -1,0 +1,147 @@
+name: Publish release
+
+on:
+  push:
+    branches:
+      - geph5
+    paths-ignore:
+      - '.github/**'
+      - 'AGENTS.md'
+      - 'README.md'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Build client
+        run: cargo build --locked --release -p geph5-client
+
+      - name: Stage binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/geph5-client.exe dist/geph5-client-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/geph5-client-windows-x86_64.exe
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: linux-musl
+
+      - name: Build client
+        run: >-
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          --features aws_lambda --manifest-path binaries/geph5-client/Cargo.toml
+
+      - name: Stage binary
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/geph5-client dist/geph5-client-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/geph5-client-linux-x86_64
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute release identity
+        id: release
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          run="${GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=geph5-client-v${version}-fork.${run}" >> "$GITHUB_OUTPUT"
+          echo "title=geph5-client v${version} fork.${run}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate checksums and release notes
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum geph5-client-* > SHA256SUMS.txt)
+          {
+            printf 'Fork build of `geph5-client` based on upstream Geph5 v%s.\n\n' "$VERSION"
+            printf -- '- Commit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- Run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf -- '- Upstream: https://github.com/geph-official/geph5\n\n'
+            printf 'Recent commits included:\n\n'
+            git log --no-merges -8 --format='- `%h` %s'
+            printf '\nAssets:\n\n'
+            printf -- '- `geph5-client-windows-x86_64.exe`: Windows x64 client\n'
+            printf -- '- `geph5-client-linux-x86_64`: Linux x86_64 static (musl) client\n'
+            printf -- '- `SHA256SUMS.txt`: SHA-256 checksums\n\n'
+            printf 'Verify downloads with `sha256sum -c SHA256SUMS.txt`.\n'
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          TITLE: ${{ steps.release.outputs.title }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          fi
