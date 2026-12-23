@@ -19,6 +19,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Synced upstream gephgui-pkg tag. Installer version is derived from this tag
+  # plus the fork run number below; bump this pin only together with a GUI sync.
+  GEPHGUI_PKG_TAG: v5.9.4
 
 jobs:
   build-windows:
@@ -99,10 +102,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: geph-official/gephgui-pkg
-          ref: v5.9.5
+          ref: ${{ env.GEPHGUI_PKG_TAG }}
           path: pkg
           persist-credentials: false
           submodules: false
+          fetch-depth: 0
+
+      - name: Resolve installer version from locked upstream tag
+        id: pkgver
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git -C pkg describe --tags --exact-match)"
+          test "$tag" = "$GEPHGUI_PKG_TAG"
+          base="${tag#v}"
+          echo "installer_version=${base}-fork.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "installer_version=${base}-fork.${GITHUB_RUN_NUMBER}"
 
       - name: Check out GUI and frontend submodules
         run: git -C pkg submodule update --init --recursive -- gephgui-wry
@@ -151,25 +166,31 @@ jobs:
       - name: Build full Windows installer
         shell: bash
         env:
-          VERSION: v5.9.5-fork.${{ github.run_number }}
+          VERSION: v${{ steps.pkgver.outputs.installer_version }}
         run: |
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
           cd pkg
           bash build-windows.bash
 
-      - name: Stage installer
+      - name: Stage installer and resolved version
         shell: pwsh
+        env:
+          INSTALLER_VERSION: ${{ steps.pkgver.outputs.installer_version }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $installer = Get-ChildItem -LiteralPath 'pkg/output' -Filter 'geph-windows-*.exe' | Select-Object -First 1
           if (-not $installer) { throw 'installer output not found' }
           Copy-Item -LiteralPath $installer.FullName -Destination 'dist/geph-windows-setup.exe'
+          Set-Content -LiteralPath 'dist/installer-version.txt' -Value $env:INSTALLER_VERSION -Encoding ascii -NoNewline
           Get-Item -LiteralPath 'dist/geph-windows-setup.exe' | Select-Object Name,Length
+          Get-Content -LiteralPath 'dist/installer-version.txt'
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows-installer
-          path: dist/geph-windows-setup.exe
+          path: |
+            dist/geph-windows-setup.exe
+            dist/installer-version.txt
           if-no-files-found: error
 
   publish:
@@ -202,16 +223,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=geph5-client-v${version}-fork.${run}" >> "$GITHUB_OUTPUT"
           echo "title=geph5-client v${version} fork.${run}" >> "$GITHUB_OUTPUT"
-          echo "installer_version=5.9.5-fork.${run}" >> "$GITHUB_OUTPUT"
 
       - name: Generate checksums and release notes
         env:
           VERSION: ${{ steps.release.outputs.version }}
           TAG: ${{ steps.release.outputs.tag }}
-          INSTALLER_VERSION: ${{ steps.release.outputs.installer_version }}
         run: |
           set -euo pipefail
           test -f dist/geph-windows-setup.exe
+          INSTALLER_VERSION="$(tr -d '\r\n' < dist/installer-version.txt)"
+          test -n "$INSTALLER_VERSION"
+          export INSTALLER_VERSION
+          rm dist/installer-version.txt
           installer_sha="$(sha256sum dist/geph-windows-setup.exe | awk '{print $1}')"
           cat > dist/geph5-update-manifest.json <<EOF
           {
