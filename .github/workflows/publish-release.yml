@@ -20,10 +20,26 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Synced upstream gephgui-pkg tag. Installer version is derived from this tag
-  # plus the fork run number below; bump this pin only together with a GUI sync.
+  # plus the next fork serial; bump this pin only together with a GUI sync.
   GEPHGUI_PKG_TAG: v5.9.4
 
 jobs:
+  version:
+    if: github.ref == 'refs/heads/geph5'
+    runs-on: ubuntu-24.04
+    outputs:
+      fork: ${{ steps.next.outputs.fork }}
+    steps:
+      - name: Compute next fork release serial
+        id: next
+        run: |
+          set -euo pipefail
+          tags="$(git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}.git" 'refs/tags/geph5-client-v*-fork.*' || true)"
+          last="$(printf '%s\n' "$tags" | sed -nE 's#.*refs/tags/geph5-client-v.*-fork\.([0-9]+)(\^\{\})?$#\1#p' | sort -n | tail -n 1)"
+          fork=$(( ${last:-0} + 1 ))
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
+          echo "next fork release serial: $fork"
+
   build-windows:
     if: github.ref == 'refs/heads/geph5'
     runs-on: windows-latest
@@ -92,6 +108,7 @@ jobs:
 
   build-windows-installer:
     if: github.ref == 'refs/heads/geph5'
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -108,16 +125,18 @@ jobs:
           submodules: false
           fetch-depth: 0
 
-      - name: Resolve installer version from locked upstream tag
+      - name: Resolve installer version from locked upstream tag and fork serial
         id: pkgver
         shell: bash
+        env:
+          FORK_NUMBER: ${{ needs.version.outputs.fork }}
         run: |
           set -euo pipefail
           tag="$(git -C pkg describe --tags --exact-match)"
           test "$tag" = "$GEPHGUI_PKG_TAG"
           base="${tag#v}"
-          echo "installer_version=${base}-fork.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          echo "installer_version=${base}-fork.${GITHUB_RUN_NUMBER}"
+          echo "installer_version=${base}-fork.${FORK_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "installer_version=${base}-fork.${FORK_NUMBER}"
 
       - name: Check out GUI and frontend submodules
         run: git -C pkg submodule update --init --recursive -- gephgui-wry
@@ -195,7 +214,7 @@ jobs:
 
   publish:
     if: github.ref == 'refs/heads/geph5'
-    needs: [build-windows, build-linux, build-windows-installer]
+    needs: [version, build-windows, build-linux, build-windows-installer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -215,14 +234,15 @@ jobs:
 
       - name: Compute release identity
         id: release
+        env:
+          FORK_NUMBER: ${{ needs.version.outputs.fork }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           test -n "$version"
-          run="${GITHUB_RUN_NUMBER}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=geph5-client-v${version}-fork.${run}" >> "$GITHUB_OUTPUT"
-          echo "title=geph5-client v${version} fork.${run}" >> "$GITHUB_OUTPUT"
+          echo "tag=geph5-client-v${version}-fork.${FORK_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "title=geph5-client v${version} fork.${FORK_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Generate checksums and release notes
         env:
