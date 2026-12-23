@@ -151,7 +151,7 @@ jobs:
       - name: Build full Windows installer
         shell: bash
         env:
-          VERSION: v5.9.5-fork.${{ github.run_number }}
+          VERSION: v5.9.6-fork.${{ github.run_number }}
         run: |
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
           cd pkg
@@ -202,7 +202,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=geph5-client-v${version}-fork.${run}" >> "$GITHUB_OUTPUT"
           echo "title=geph5-client v${version} fork.${run}" >> "$GITHUB_OUTPUT"
-          echo "installer_version=5.9.5-fork.${run}" >> "$GITHUB_OUTPUT"
+          echo "installer_version=5.9.6-fork.${run}" >> "$GITHUB_OUTPUT"
 
       - name: Generate checksums and release notes
         env:
