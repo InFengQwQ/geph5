@@ -26,6 +26,7 @@ jobs:
       SYNC_BRANCH: ${{ vars.SYNC_BRANCH || 'chore/sync-fork' }}
       FORK_BRANCH: ${{ vars.FORK_BRANCH || 'geph5' }}
       MIRROR_BRANCH: ${{ vars.MIRROR_BRANCH || 'master' }}
+      GUI_UPSTREAM_REPO: ${{ vars.GUI_UPSTREAM_REPO || 'geph-official/gephgui-pkg' }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7

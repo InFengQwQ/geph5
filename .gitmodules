@@ -1,0 +1,3 @@
+[submodule "third_party/gephgui-pkg"]
+	path = third_party/gephgui-pkg
+	url = https://github.com/geph-official/gephgui-pkg.git

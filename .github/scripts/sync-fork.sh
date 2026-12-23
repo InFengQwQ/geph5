@@ -7,6 +7,7 @@ set -euo pipefail
 : "${SYNC_BRANCH:?SYNC_BRANCH is required}"
 : "${UPSTREAM_BRANCH:?UPSTREAM_BRANCH is required}"
 : "${FORK_BRANCH:?FORK_BRANCH is required}"
+GUI_UPSTREAM_REPO="${GUI_UPSTREAM_REPO:-geph-official/gephgui-pkg}"
 
 notes="${RUNNER_TEMP:-/tmp}/sync-notes.md"
 : > "$notes"
@@ -37,6 +38,23 @@ fi
 
 git switch -C "$SYNC_BRANCH"
 
+# Keep the GUI package submodule on the latest stable upstream tag. The build
+# derives its version prefix from that tag; geph5 itself is built from this repo.
+gui_changed=false
+gui_repo_url="https://github.com/${GUI_UPSTREAM_REPO}.git"
+gui_tags="$(git ls-remote --tags --refs "$gui_repo_url" 'refs/tags/v*' || true)"
+gui_tag="$(printf '%s\n' "$gui_tags" | awk '$2 !~ /-/ {sub("refs/tags/", "", $2); print $2}' | sort -V | tail -n 1)"
+if [ -n "$gui_tag" ]; then
+  gui_sha="$(git ls-remote "$gui_repo_url" "refs/tags/${gui_tag}^{}" | awk 'NR == 1 {print $1}')"
+  if [ -z "$gui_sha" ]; then
+    gui_sha="$(git ls-remote "$gui_repo_url" "refs/tags/${gui_tag}" | awk 'NR == 1 {print $1}')"
+  fi
+  gui_current="$(git rev-parse -q --verify "HEAD:third_party/gephgui-pkg" || true)"
+  if [ -n "$gui_sha" ] && [ "$gui_sha" != "$gui_current" ]; then
+    gui_changed=true
+  fi
+fi
+
 count="$(git rev-list --count "HEAD..$upstream")"
 {
   printf 'Sync `%s@%s`: **%s** new upstream commit(s).\n\n' \
@@ -47,6 +65,9 @@ count="$(git rev-list --count "HEAD..$upstream")"
     printf '\n</details>\n\n'
   fi
 } > "$notes"
+if [ "$gui_changed" = true ]; then
+  printf '### GUI package sync\n\nUpdated `third_party/gephgui-pkg` to upstream `%s` (`%s`).\n\n' "$gui_tag" "$gui_sha" >> "$notes"
+fi
 
 # A conflict here is expected; the conflict policy below settles it.
 git merge --no-commit --no-ff "$upstream" || true
@@ -82,6 +103,9 @@ if [ -n "$conflicts" ]; then
 fi
 
 git add -A
+if [ "$gui_changed" = true ]; then
+  git update-index --add --cacheinfo "160000,$gui_sha,third_party/gephgui-pkg"
+fi
 
 # Upstream should not ship binaries. Catch anything the merge added, changed, or
 # renamed, including the common Unix library and archive extensions.
@@ -124,6 +148,10 @@ if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
     printf 'Resolved tree matches the fork tip; this merge only records upstream ancestry (see conflicts above).\n\n' >> "$notes"
   fi
   git commit --allow-empty -q -m "chore: sync upstream $(date -u +%Y-%m-%d)"
+  git push --force-with-lease origin "$SYNC_BRANCH"
+  echo "changed=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+elif [ "$gui_changed" = true ]; then
+  git commit -q -m "chore: sync upstream $(date -u +%Y-%m-%d)"
   git push --force-with-lease origin "$SYNC_BRANCH"
   echo "changed=true" >> "${GITHUB_OUTPUT:-/dev/null}"
 else

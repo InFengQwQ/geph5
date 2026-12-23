@@ -19,9 +19,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Synced upstream gephgui-pkg tag. Installer version is derived from this tag
-  # plus the next fork serial; bump this pin only together with a GUI sync.
-  GEPHGUI_PKG_TAG: v5.9.4
 
 jobs:
   version:
@@ -113,40 +110,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: fork
           persist-credentials: false
 
-      - uses: actions/checkout@v7
-        with:
-          repository: geph-official/gephgui-pkg
-          ref: ${{ env.GEPHGUI_PKG_TAG }}
-          path: pkg
-          persist-credentials: false
-          submodules: false
-          fetch-depth: 0
+      - name: Check out synced GUI package and GUI source submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule update --init -- third_party/gephgui-pkg
+          git -C third_party/gephgui-pkg submodule update --init --recursive -- gephgui-wry
 
-      - name: Resolve installer version from locked upstream tag and fork serial
+      - name: Resolve installer version from synced GUI tag and fork serial
         id: pkgver
         shell: bash
         env:
           FORK_NUMBER: ${{ needs.version.outputs.fork }}
         run: |
           set -euo pipefail
-          tag="$(git -C pkg describe --tags --exact-match)"
-          test "$tag" = "$GEPHGUI_PKG_TAG"
+          tag="$(git -C third_party/gephgui-pkg describe --tags --exact-match)"
+          test -n "$tag"
           base="${tag#v}"
           echo "installer_version=${base}-fork.${FORK_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "installer_version=${base}-fork.${FORK_NUMBER}"
 
-      - name: Check out GUI and frontend submodules
-        run: git -C pkg submodule update --init --recursive -- gephgui-wry
-
       - name: Stage fork geph5 sources in package
         shell: pwsh
         run: |
-          Remove-Item -LiteralPath 'pkg/geph5' -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path 'pkg/geph5' | Out-Null
-          robocopy (Resolve-Path 'fork').Path (Resolve-Path 'pkg/geph5').Path /E /XD .git target /NFL /NDL /NJH /NJS /NP | Out-Null
+          Remove-Item -LiteralPath 'third_party/gephgui-pkg/geph5' -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path 'third_party/gephgui-pkg/geph5' | Out-Null
+          robocopy (Resolve-Path '.').Path (Resolve-Path 'third_party/gephgui-pkg/geph5').Path /E /XD .git target third_party /NFL /NDL /NJH /NJS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
           $global:LASTEXITCODE = 0
 
@@ -188,7 +179,7 @@ jobs:
           VERSION: v${{ steps.pkgver.outputs.installer_version }}
         run: |
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-          cd pkg
+          cd third_party/gephgui-pkg
           bash build-windows.bash
 
       - name: Stage installer and resolved version
@@ -197,7 +188,7 @@ jobs:
           INSTALLER_VERSION: ${{ steps.pkgver.outputs.installer_version }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $installer = Get-ChildItem -LiteralPath 'pkg/output' -Filter 'geph-windows-*.exe' | Select-Object -First 1
+          $installer = Get-ChildItem -LiteralPath 'third_party/gephgui-pkg/output' -Filter 'geph-windows-*.exe' | Select-Object -First 1
           if (-not $installer) { throw 'installer output not found' }
           Copy-Item -LiteralPath $installer.FullName -Destination 'dist/geph-windows-setup.exe'
           Set-Content -LiteralPath 'dist/installer-version.txt' -Value $env:INSTALLER_VERSION -Encoding ascii -NoNewline
