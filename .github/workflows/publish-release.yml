@@ -87,9 +87,94 @@ jobs:
           path: dist/geph5-client-linux-x86_64
           if-no-files-found: error
 
+  build-windows-installer:
+    if: github.ref == 'refs/heads/geph5'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: fork
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: geph-official/gephgui-pkg
+          ref: v5.9.5
+          path: pkg
+          persist-credentials: false
+          submodules: false
+
+      - name: Check out GUI and frontend submodules
+        run: git -C pkg submodule update --init --recursive -- gephgui-wry
+
+      - name: Stage fork geph5 sources in package
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath 'pkg/geph5' -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path 'pkg/geph5' | Out-Null
+          robocopy (Resolve-Path 'fork').Path (Resolve-Path 'pkg/geph5').Path /E /XD .git target /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+          $global:LASTEXITCODE = 0
+
+      - name: Set up 32-bit Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-i686-pc-windows-msvc --profile minimal
+          rustup default stable-i686-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Provide unzip for Git Bash
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          cat > "$HOME/.local/bin/unzip" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          zip="$2"
+          dest=""
+          for ((i = 1; i <= $#; i++)); do
+            if [ "${!i}" = "-d" ]; then
+              j=$((i + 1))
+              dest="${!j}"
+            fi
+          done
+          if [ -z "$dest" ]; then
+            echo "unzip shim: missing -d" >&2
+            exit 2
+          fi
+          mkdir -p "$dest"
+          powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$(cygpath -w "$zip")' -DestinationPath '$(cygpath -w "$dest")' -Force"
+          EOF
+          chmod +x "$HOME/.local/bin/unzip"
+
+      - name: Build full Windows installer
+        shell: bash
+        env:
+          VERSION: v5.9.5-fork.${{ github.run_number }}
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          cd pkg
+          bash build-windows.bash
+
+      - name: Stage installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $installer = Get-ChildItem -LiteralPath 'pkg/output' -Filter 'geph-windows-*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'installer output not found' }
+          Copy-Item -LiteralPath $installer.FullName -Destination 'dist/geph-windows-setup.exe'
+          Get-Item -LiteralPath 'dist/geph-windows-setup.exe' | Select-Object Name,Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: dist/geph-windows-setup.exe
+          if-no-files-found: error
+
   publish:
     if: github.ref == 'refs/heads/geph5'
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-windows-installer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -117,14 +202,27 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=geph5-client-v${version}-fork.${run}" >> "$GITHUB_OUTPUT"
           echo "title=geph5-client v${version} fork.${run}" >> "$GITHUB_OUTPUT"
+          echo "installer_version=5.9.5-fork.${run}" >> "$GITHUB_OUTPUT"
 
       - name: Generate checksums and release notes
         env:
           VERSION: ${{ steps.release.outputs.version }}
           TAG: ${{ steps.release.outputs.tag }}
+          INSTALLER_VERSION: ${{ steps.release.outputs.installer_version }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum geph5-client-* > SHA256SUMS.txt)
+          test -f dist/geph-windows-setup.exe
+          installer_sha="$(sha256sum dist/geph-windows-setup.exe | awk '{print $1}')"
+          cat > dist/geph5-update-manifest.json <<EOF
+          {
+            "windows-stable": {
+              "version": "${INSTALLER_VERSION}",
+              "sha256": "${installer_sha}",
+              "filename": "geph-windows-setup.exe"
+            }
+          }
+          EOF
+          (cd dist && sha256sum geph5-client-* geph-windows-setup.exe geph5-update-manifest.json > SHA256SUMS.txt)
           {
             printf 'Fork build of `geph5-client` based on upstream Geph5 v%s.\n\n' "$VERSION"
             printf -- '- Commit: `%s`\n' "$GITHUB_SHA"
@@ -135,7 +233,10 @@ jobs:
             printf '\nAssets:\n\n'
             printf -- '- `geph5-client-windows-x86_64.exe`: Windows x64 client\n'
             printf -- '- `geph5-client-linux-x86_64`: Linux x86_64 static (musl) client\n'
+            printf -- '- `geph-windows-setup.exe`: Windows full installer (GUI %s + manager + client)\n' "$INSTALLER_VERSION"
+            printf -- '- `geph5-update-manifest.json`: in-app update manifest for the fork channel\n'
             printf -- '- `SHA256SUMS.txt`: SHA-256 checksums\n\n'
+            printf 'Note: the fork Windows installer is unsigned; verify `SHA256SUMS.txt` before running it.\n\n'
             printf 'Verify downloads with `sha256sum -c SHA256SUMS.txt`.\n'
           } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
